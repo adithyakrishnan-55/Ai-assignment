@@ -1,0 +1,21 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.swp
+
+# Git folder
+.git/
+
+# Data files (processed outputs)
+data/output.avi
+snapshots/
+
+# OS or IDE specific files
+.DS_Store
+*.vscode/
+*.idea/
+
+# Environment
+.venv/
