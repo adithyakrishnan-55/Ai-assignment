@@ -1,52 +1,103 @@
-from utils.detection import ObjectDetector
-from utils.tracker import create_tracker, update_tracks
-from utils.counter import FootfallCounter
+"""
+main.py
+-------
+Footfall Counter for side-mounted cameras using YOLOv8 and SORT tracker.
+"""
+
 import cv2
-import logging
 import numpy as np
+from ultralytics import YOLO
+from sort.sort import Sort
 
-VIDEO_SOURCE = "data/input.mp4"
-OUTPUT_PATH = "data/output.avi"
+# ===== Configurations =====
+VIDEO_SOURCE = "/dev/video2"      # change to your camera index or video path
+MODEL_PATH = "yolov8n.pt"         # YOLOv8 lightweight model
+LINE_POSITION_RATIO = 0.5          # vertical line at middle of frame
+DIRECTION_LABELS = {"right": "IN", "left": "OUT"}  # define IN/OUT labels
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+# ===== Initialize YOLO Model =====
+print("[INFO] Loading YOLOv8 model...")
+model = YOLO(MODEL_PATH)
 
-def main():
-    cap = cv2.VideoCapture(VIDEO_SOURCE)
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = int(cap.get(cv2.CAP_PROP_FPS))
-    out = cv2.VideoWriter(OUTPUT_PATH, cv2.VideoWriter_fourcc(*"XVID"), fps, (width, height))
+# ===== Initialize Video Capture =====
+cap = cv2.VideoCapture(VIDEO_SOURCE)
+if not cap.isOpened():
+    print(f"[ERROR] Cannot open video/camera: {VIDEO_SOURCE}")
+    exit()
 
-    detector = ObjectDetector()
-    tracker = create_tracker()
-    counter = FootfallCounter(line_y=int(height/2))
+width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+line_x = int(width * LINE_POSITION_RATIO)  # vertical line x-position
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+# ===== Initialize Tracker & Variables =====
+tracker = Sort(max_age=30, min_hits=3, iou_threshold=0.3)
+centroid_memory = {}  # store previous X position per ID
+counts = {"IN": 0, "OUT": 0}
+counted_ids = set()
 
-        detections = detector.detect(frame)
-        tracks = update_tracks(tracker, detections)
-        counter.update(tracks)
-        counter.draw(frame)
+print("[INFO] Starting video feed... Press 'q' to quit.")
 
-        # Draw bounding boxes
-        for x1, y1, x2, y2, track_id in tracks:
-            cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), (255, 0, 0), 2)
-            cv2.putText(frame, f"ID {int(track_id)}", (int(x1), int(y1)-10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        print("[WARN] Failed to grab frame")
+        break
 
-        out.write(frame)
-        cv2.imshow("Footfall Counter", frame)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
+    # ===== YOLO Detection =====
+    results = model(frame)
+    detections = []
+    for r in results:
+        for box in r.boxes:
+            if int(box.cls[0]) == 0:  # class 0 = 'person'
+                x1, y1, x2, y2 = map(int, box.xyxy[0])
+                conf = float(box.conf[0])
+                detections.append([x1, y1, x2, y2, conf])
 
-    cap.release()
-    out.release()
-    cv2.destroyAllWindows()
-    logging.info(f"Processing complete! Output saved to {OUTPUT_PATH}")
-    logging.info(f"Final Counts → In: {counter.count_in}, Out: {counter.count_out}")
+    detections = np.array(detections) if detections else np.empty((0, 5))
 
-if __name__ == "__main__":
-    main()
+    # ===== Update Tracker =====
+    tracks = tracker.update(detections)
+
+    # ===== Draw Vertical Counting Line =====
+    cv2.line(frame, (line_x, 0), (line_x, height), (0, 255, 0), 2)
+
+    # ===== Process Tracks and Count =====
+    for track in tracks:
+        x1, y1, x2, y2, track_id = map(int, track)
+        cx = (x1 + x2) // 2
+
+        # Draw bounding box + ID
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 0, 0), 2)
+        cv2.putText(frame, f"ID {track_id}", (x1, y1 - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+
+        # Counting logic for vertical line
+        if track_id in centroid_memory:
+            prev_cx = centroid_memory[track_id]
+            if track_id not in counted_ids:
+                # Moving right
+                if prev_cx < line_x <= cx:
+                    counts["IN"] += 1
+                    counted_ids.add(track_id)
+                # Moving left
+                elif prev_cx > line_x >= cx:
+                    counts["OUT"] += 1
+                    counted_ids.add(track_id)
+
+        centroid_memory[track_id] = cx
+
+    # ===== Display Counts =====
+    cv2.putText(frame, f"IN: {counts['IN']}", (10, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+    cv2.putText(frame, f"OUT: {counts['OUT']}", (10, 80),
+                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+
+    # ===== Show Video =====
+    cv2.imshow("Footfall Counter", frame)
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+# ===== Cleanup =====
+cap.release()
+cv2.destroyAllWindows()
+print(f"[INFO] Counting stopped. IN: {counts['IN']} | OUT: {counts['OUT']}")
